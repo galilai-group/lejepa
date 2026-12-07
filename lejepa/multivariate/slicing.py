@@ -103,8 +103,8 @@ class SlicingUnivariateTest(torch.nn.Module):
         self.univariate_test = univariate_test
         self.clip_value = clip_value
         self.register_buffer("global_step", torch.zeros((), dtype=torch.long))
+        self._step_int = 0
 
-        # Generator reuse
         self._generator = None
         self._generator_device = None
 
@@ -128,19 +128,23 @@ class SlicingUnivariateTest(torch.nn.Module):
                 - Scalar tensor if reduction='mean' or 'sum'
                 - Shape (*, num_slices) if reduction=None
         """
+        is_dist = dist.is_available() and dist.is_initialized()
         with torch.no_grad():
-            # Synchronize global_step across all ranks
-            global_step_sync = all_reduce(self.global_step.clone(), op="MAX")
-            seed = global_step_sync.item()
-            dev = dict(device=x.device)
+            if is_dist:
+                global_step_sync = all_reduce(self.global_step.clone(), op="MAX")
+                seed = global_step_sync.item()
+                self.global_step.add_(1)
+                self._step_int = seed + 1
+            else:
+                seed = self._step_int
+                self._step_int += 1
 
-            # Get reusable generator
             g = self._get_generator(x.device, seed)
 
             proj_shape = (x.size(-1), self.num_slices)
-            A = torch.randn(proj_shape, **dev, generator=g)
-            A /= A.norm(p=2, dim=0)
-            self.global_step.add_(1)
+            A = torch.randn(proj_shape, device=x.device, dtype=x.dtype, generator=g)
+            norms = A.norm(p=2, dim=0).clamp_min(1e-4)
+            A.div_(norms)
 
         stats = self.univariate_test(x @ A)
         if self.clip_value is not None:

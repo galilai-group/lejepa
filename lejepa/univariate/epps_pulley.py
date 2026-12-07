@@ -1,8 +1,204 @@
 import torch
-from .base import UnivariateTest
 from torch import distributed as dist
-from torch.distributed.nn import all_reduce as functional_all_reduce
 from torch.distributed.nn import ReduceOp
+from torch.distributed.nn import all_reduce as functional_all_reduce
+
+from .base import UnivariateTest
+
+_METAL_SHADER_CACHE: dict[int, object] = {}
+
+
+def _get_metal_epps_pulley_lib(num_pos_points: int):
+    lib = _METAL_SHADER_CACHE.get(num_pos_points)
+    if lib is not None:
+        return lib
+
+    src = f"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void epps_pulley_fwd(
+    device const float* x [[buffer(0)]],
+    device const float* phi [[buffer(1)]],
+    device const float* weights [[buffer(2)]],
+    device float* out_stat [[buffer(3)]],
+    device float* out_a [[buffer(4)]],
+    device float* out_b [[buffer(5)]],
+    constant uint& N [[buffer(6)]],
+    constant uint& K [[buffer(7)]],
+    constant float& dt [[buffer(8)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]]
+) {{
+    constexpr uint M = {num_pos_points};
+    uint v = gid / K;
+    uint k = gid % K;
+    uint base_v = v * N * K + k;
+
+    float sc[M];
+    float ss[M];
+    for (uint m = 0; m < M; ++m) {{
+        sc[m] = 0.0f;
+        ss[m] = 0.0f;
+    }}
+
+    for (uint n = tid; n < N; n += tg_size) {{
+        float theta = dt * x[base_v + n * K];
+        float c1 = cos(theta);
+        float s1 = sin(theta);
+        float two_c1 = 2.0f * c1;
+        float cm_prev = 1.0f;
+        float sm_prev = 0.0f;
+        float cm = c1;
+        float sm = s1;
+        sc[0] += cm;
+        ss[0] += sm;
+        for (uint m = 1; m < M; ++m) {{
+            float cn = fma(two_c1, cm, -cm_prev);
+            float sn = fma(two_c1, sm, -sm_prev);
+            cm_prev = cm;
+            sm_prev = sm;
+            cm = cn;
+            sm = sn;
+            sc[m] += cm;
+            ss[m] += sm;
+        }}
+    }}
+
+    threadgroup float smem_c[64];
+    threadgroup float smem_s[64];
+
+    float stat_acc = 0.0f;
+    float inv_N = 1.0f / float(N);
+    uint ab_base = gid * M;
+
+    for (uint m = 0; m < M; ++m) {{
+        smem_c[tid] = sc[m];
+        smem_s[tid] = ss[m];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint stride = tg_size >> 1; stride > 0; stride >>= 1) {{
+            if (tid < stride) {{
+                smem_c[tid] += smem_c[tid + stride];
+                smem_s[tid] += smem_s[tid + stride];
+            }}
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }}
+        if (tid == 0) {{
+            float cm = smem_c[0] * inv_N;
+            float sm = smem_s[0] * inv_N;
+            float diff_c = cm - phi[m];
+            float w = weights[m];
+            stat_acc += (diff_c * diff_c + sm * sm) * w;
+            float tm = float(m + 1) * dt;
+            float coeff = 2.0f * w * tm;
+            out_a[ab_base + m] = coeff * diff_c;
+            out_b[ab_base + m] = coeff * sm;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+
+    if (tid == 0) {{
+        out_stat[gid] = stat_acc * float(N);
+    }}
+}}
+
+kernel void epps_pulley_bwd(
+    device const float* x [[buffer(0)]],
+    device const float* a_buf [[buffer(1)]],
+    device const float* b_buf [[buffer(2)]],
+    device const float* grad_out [[buffer(3)]],
+    device float* grad_x [[buffer(4)]],
+    constant uint& N [[buffer(5)]],
+    constant uint& K [[buffer(6)]],
+    constant float& dt [[buffer(7)]],
+    uint idx [[thread_position_in_grid]]
+) {{
+    constexpr uint M = {num_pos_points};
+    uint k = idx % K;
+    uint tmp = idx / K;
+    uint v = tmp / N;
+    uint vk = v * K + k;
+    uint ab_base = vk * M;
+
+    float theta = dt * x[idx];
+    float c1 = cos(theta);
+    float s1 = sin(theta);
+    float two_c1 = 2.0f * c1;
+
+    float cm_prev = 1.0f;
+    float sm_prev = 0.0f;
+    float cm = c1;
+    float sm = s1;
+
+    float acc = -a_buf[ab_base] * sm + b_buf[ab_base] * cm;
+    for (uint m = 1; m < M; ++m) {{
+        float cn = fma(two_c1, cm, -cm_prev);
+        float sn = fma(two_c1, sm, -sm_prev);
+        cm_prev = cm;
+        sm_prev = sm;
+        cm = cn;
+        sm = sn;
+        acc = fma(-a_buf[ab_base + m], sm, acc);
+        acc = fma(b_buf[ab_base + m], cm, acc);
+    }}
+
+    grad_x[idx] = grad_out[vk] * acc;
+}}
+"""
+    lib = torch.mps.compile_shader(src)
+    _METAL_SHADER_CACHE[num_pos_points] = lib
+    return lib
+
+
+class _MetalEppsPulleyFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, phi_pos, weights_pos, dt: float, lib):
+        x_c = x.contiguous()
+        orig_shape = x_c.shape
+        N, K = orig_shape[-2], orig_shape[-1]
+        V = x_c.numel() // (N * K)
+        M = phi_pos.numel()
+        out_stat = torch.empty((V, K), device=x_c.device, dtype=torch.float32)
+        out_a = torch.empty((V, K, M), device=x_c.device, dtype=torch.float32)
+        out_b = torch.empty((V, K, M), device=x_c.device, dtype=torch.float32)
+        tg = 64
+        lib.epps_pulley_fwd(
+            x_c,
+            phi_pos,
+            weights_pos,
+            out_stat,
+            out_a,
+            out_b,
+            N,
+            K,
+            dt,
+            threads=V * K * tg,
+            group_size=tg,
+        )
+        ctx.save_for_backward(x_c, out_a, out_b)
+        ctx.meta = (N, K, dt, lib, orig_shape)
+        return out_stat.view(*orig_shape[:-2], K)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x_c, out_a, out_b = ctx.saved_tensors
+        N, K, dt, lib, orig_shape = ctx.meta
+        go = grad_out.contiguous()
+        grad_x = torch.empty_like(x_c)
+        lib.epps_pulley_bwd(
+            x_c,
+            out_a,
+            out_b,
+            go,
+            grad_x,
+            N,
+            K,
+            dt,
+            threads=x_c.numel(),
+            group_size=256,
+        )
+        return grad_x.view(orig_shape), None, None, None, None
 
 
 def all_reduce(x, op="AVG"):
@@ -66,36 +262,47 @@ class EppsPulley(UnivariateTest):
         assert n_points % 2 == 1
         self.integration = integration
         self.n_points = n_points
-        # Precompute phi
+        self.dt = float(t_max) / (n_points - 1)
 
-        # Linearly spaced positive points (including 0)
         t = torch.linspace(0, t_max, n_points, dtype=torch.float32)
         self.register_buffer("t", t)
-        dt = t_max / (n_points - 1)
+        dt = self.dt
         weights = torch.full((n_points,), 2 * dt, dtype=torch.float32)
-        weights[[0, -1]] = dt  # Half-weight at t=0
+        weights[[0, -1]] = dt
         self.register_buffer("phi", self.t.square().mul_(0.5).neg_().exp_())
         self.register_buffer("weights", weights * self.phi)
+        self.register_buffer("phi_pos", self.phi[1:].contiguous())
+        self.register_buffer("weights_pos", self.weights[1:].contiguous())
 
     def forward(self, x):
+        is_dist = dist.is_available() and dist.is_initialized()
+        if (
+            x.device.type == "mps"
+            and x.dtype == torch.float32
+            and not is_dist
+            and self.integration == "trapezoid"
+            and 1 <= self.n_points - 1 <= 32
+            and hasattr(torch.mps, "compile_shader")
+            and x.ndim >= 2
+        ):
+            lib = _get_metal_epps_pulley_lib(self.n_points - 1)
+            return _MetalEppsPulleyFn.apply(
+                x, self.phi_pos, self.weights_pos, self.dt, lib
+            )
+
         N = x.size(-2)
-        # Compute cos/sin only for t >= 0
-        x_t = x.unsqueeze(-1) * self.t  # (*, N, K, n_points)
+        x_t = x.unsqueeze(-1) * self.t
         cos_vals = torch.cos(x_t)
         sin_vals = torch.sin(x_t)
 
-        # Mean across batch
-        cos_mean = cos_vals.mean(-3)  # (*, n_points)
-        sin_mean = sin_vals.mean(-3)  # (*, n_points)
+        cos_mean = cos_vals.mean(-3)
+        sin_mean = sin_vals.mean(-3)
 
-        # DDP reduction
         cos_mean = all_reduce(cos_mean)
         sin_mean = all_reduce(sin_mean)
 
-        # Compute error (symmetry already in weights)
         err = (cos_mean - self.phi).square() + sin_mean.square()
 
-        # Weighted integration
         return (err @ self.weights) * N * self.world_size
 
 
