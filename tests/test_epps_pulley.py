@@ -704,3 +704,35 @@ class TestEppsPulleyComparison:
         # Both should detect non-normality
         assert (result_narrow > 0.01).all()
         assert (result_wide > 0.01).all()
+
+
+class TestEppsPulleyIntegration:
+    """The `integration` argument must select the quadrature rule (#51)."""
+
+    def test_simpson_weights_differ_from_trapezoid(self):
+        trap = EppsPulley(integration="trapezoid")
+        simp = EppsPulley(integration="simpson")
+        assert not torch.allclose(trap.weights, simp.weights)
+
+    def test_simpson_statistic_differs_from_trapezoid(self):
+        torch.manual_seed(42)
+        x = torch.randn(500, 2)
+        trap = EppsPulley(integration="trapezoid")(x)
+        simp = EppsPulley(integration="simpson")(x)
+        assert not torch.allclose(trap, simp)
+
+    def test_unknown_integration_raises(self):
+        with pytest.raises(ValueError, match="Unsupported integration rule"):
+            EppsPulley(integration="gauss-hermite")
+        with pytest.raises(ValueError, match="Unsupported integration rule"):
+            EppsPulley(integration="bogus")
+
+    def test_simpson_closer_to_fine_reference_than_trapezoid(self):
+        # Simpson's rule is O(dt^4), trapezoid O(dt^2): at the same coarse
+        # grid, Simpson should sit closer to a fine-grid reference.
+        torch.manual_seed(42)
+        x = torch.randn(2000, 1)
+        reference = EppsPulley(n_points=2001, integration="trapezoid")(x)
+        trap = EppsPulley(n_points=17, integration="trapezoid")(x)
+        simp = EppsPulley(n_points=17, integration="simpson")(x)
+        assert (simp - reference).abs() < (trap - reference).abs()
