@@ -30,12 +30,12 @@ class EppsPulley(UnivariateTest):
     Args:
         t_max (float, optional): Maximum integration point for linear spacing methods.
             Only used for 'trapezoid' and 'simpson' integration. Default: 3.
-        n_points (int, optional): Number of integration points. Must be odd for
-            'simpson' integration. For 'gauss-hermite', this determines the number
-            of positive nodes. Default: 17.
+        n_points (int, optional): Number of integration points. Must be odd
+            (an even number of intervals, as 'simpson' requires). Default: 17.
         integration (str, optional): Integration method to use. One of:
             - 'trapezoid': Trapezoidal rule with linear spacing over [0, t_max]
-            Default: 'trapezoid'.
+            - 'simpson': Simpson's rule with linear spacing over [0, t_max]
+            Default: 'trapezoid'. Any other value raises ValueError.
 
     Attributes:
         t (torch.Tensor): Integration points (positive half, including 0).
@@ -48,8 +48,6 @@ class EppsPulley(UnivariateTest):
     Notes:
         - The implementation exploits symmetry: only t ≥ 0 are computed, and
           contributions from -t are implicitly added via doubled weights.
-        - For 'gauss-hermite', nodes and weights are adapted from the standard
-          Gauss-Hermite quadrature to integrate against exp(-t²).
         - Supports distributed training via all_reduce operations.
 
     Example:
@@ -64,6 +62,11 @@ class EppsPulley(UnivariateTest):
     ):
         super().__init__()
         assert n_points % 2 == 1
+        if integration not in ("trapezoid", "simpson"):
+            raise ValueError(
+                f"Unsupported integration rule: {integration!r}. "
+                "Supported rules are 'trapezoid' and 'simpson'."
+            )
         self.integration = integration
         self.n_points = n_points
         # Precompute phi
@@ -72,8 +75,16 @@ class EppsPulley(UnivariateTest):
         t = torch.linspace(0, t_max, n_points, dtype=torch.float32)
         self.register_buffer("t", t)
         dt = t_max / (n_points - 1)
-        weights = torch.full((n_points,), 2 * dt, dtype=torch.float32)
-        weights[[0, -1]] = dt  # Half-weight at t=0
+        if integration == "simpson":
+            # Simpson weights on [0, t_max] are dt/3 * [1, 4, 2, 4, ..., 1];
+            # doubled for the symmetric negative half, as below.
+            weights = torch.full((n_points,), 2.0, dtype=torch.float32)
+            weights[1:-1:2] = 4.0
+            weights[[0, -1]] = 1.0
+            weights *= 2 * dt / 3
+        else:
+            weights = torch.full((n_points,), 2 * dt, dtype=torch.float32)
+            weights[[0, -1]] = dt  # Half-weight at t=0
         self.register_buffer("phi", self.t.square().mul_(0.5).neg_().exp_())
         self.register_buffer("weights", weights * self.phi)
 
