@@ -9,16 +9,12 @@ Tests cover:
 - Reproducibility and determinism
 """
 
+import numpy as np
 import pytest
 import torch
-import numpy as np
-from scipy import stats
+
 from lejepa.univariate import EppsPulley
-import pytest
-import torch
-import numpy as np
-from scipy import stats
-from unittest.mock import Mock, patch
+from lejepa.univariate.epps_pulley import DeprecatedEppsPulley
 
 
 class TestEppsPulley:
@@ -61,9 +57,11 @@ class TestEppsPulley:
         self, ep_test, standard_normal_samples_2d
     ):
         """Test that N(0,1) samples produce low test statistics."""
-        result = ep_test(standard_normal_samples_2d)
-        # N(0,1) samples should have small statistics (good fit)
-        assert (result < 1.0).all(), f"Statistics too high for N(0,1) data: {result}"
+        # EppsPulley reports N times the integrated squared distance.
+        x = standard_normal_samples_2d
+        distance = ep_test(x) / len(x)
+        assert (distance < 1.0).all(), f"Distance too high for N(0,1) data: {distance}"
+        assert (distance < ep_test(x + 1) / len(x)).all()
 
     def test_non_standard_normal_samples_high_statistic(
         self, ep_test, non_standard_normal_samples_2d
@@ -107,10 +105,10 @@ class TestEppsPulley:
         assert result[0] < result[2], "N(0,1) should have lower stat than N(5,1)"
 
     # Parameter Tests
-    @pytest.mark.parametrize("t_range", [(-2, 2), (-3, 3), (-5, 5), (-10, 10)])
-    def test_different_t_ranges(self, t_range):
-        """Test with different t ranges."""
-        ep_test = EppsPulley(t_range=t_range)
+    @pytest.mark.parametrize("t_max", [2, 3, 5, 10])
+    def test_different_t_ranges(self, t_max):
+        """Check the positive half-grid against the full symmetric integral."""
+        ep_test = EppsPulley(t_max=t_max)
         torch.manual_seed(42)
         x = torch.randn(100, 3)
         result = ep_test(x)
@@ -118,7 +116,13 @@ class TestEppsPulley:
         assert torch.isfinite(result).all()
         assert (result >= 0).all()
 
-    @pytest.mark.parametrize("n_points", [5, 10, 20, 50])
+        # Both grids include zero, so the full grid has 2 * n_points - 1 nodes.
+        reference = DeprecatedEppsPulley(
+            t_range=(-t_max, t_max), n_points=2 * ep_test.n_points - 1
+        )
+        torch.testing.assert_close(result, len(x) * reference(x))
+
+    @pytest.mark.parametrize("n_points", [5, 11, 21, 51])
     def test_different_n_points(self, n_points):
         """Test with different numbers of integration points."""
         ep_test = EppsPulley(n_points=n_points)
@@ -132,7 +136,7 @@ class TestEppsPulley:
     @pytest.mark.parametrize("weight_type", ["gaussian", "uniform"])
     def test_different_weight_types(self, weight_type):
         """Test with different weight functions."""
-        ep_test = EppsPulley(weight_type=weight_type)
+        ep_test = DeprecatedEppsPulley(weight_type=weight_type)
         torch.manual_seed(42)
         x = torch.randn(100, 3)
         result = ep_test(x)
@@ -142,7 +146,7 @@ class TestEppsPulley:
 
     def test_invalid_weight_type_raises(self):
         """Test that invalid weight_type raises error."""
-        ep_test = EppsPulley(weight_type="invalid")
+        ep_test = DeprecatedEppsPulley(weight_type="invalid")
         x = torch.randn(100, 3)
         with pytest.raises(ValueError, match="Unknown weight type"):
             ep_test(x)
@@ -153,7 +157,7 @@ class TestEppsPulley:
         x = torch.randn(200, 2)
 
         ep_few = EppsPulley(n_points=5)
-        ep_many = EppsPulley(n_points=50)
+        ep_many = EppsPulley(n_points=51)
 
         result_few = ep_few(x)
         result_many = ep_many(x)
@@ -191,8 +195,7 @@ class TestEppsPulley:
         result = ep_test(x)
         assert result.shape == (3,)
         assert torch.isfinite(result).all()
-        # Large N(0,1) sample should have low statistic
-        assert (result < 0.1).all()
+        assert (result / len(x) < 0.1).all()
 
     def test_large_dimensionality(self, ep_test):
         """Test with large number of dimensions."""
@@ -206,9 +209,10 @@ class TestEppsPulley:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_different_dtypes(self, dtype):
         """Test with different floating point dtypes."""
-        ep_test = EppsPulley()
+        ep_test = EppsPulley().to(dtype=dtype)
         x = torch.randn(100, 3, dtype=dtype)
         result = ep_test(x)
+        assert result.dtype == dtype
         assert result.shape == (3,)
         assert torch.isfinite(result).all()
 
@@ -261,9 +265,8 @@ class TestEppsPulley:
         """Test that large N(0,1) sample has low statistic."""
         torch.manual_seed(42)
         x = torch.randn(5000, 5)
-        result = ep_test(x)
-        # Should have very low statistics (good fit)
-        assert (result < 0.05).all(), f"Large N(0,1) should have low stat: {result}"
+        distance = ep_test(x) / len(x)
+        assert (distance < 0.05).all(), f"Large N(0,1) distance: {distance}"
 
     def test_uniform_distribution_high_statistic(self, ep_test):
         """Test that uniform has high statistic."""
@@ -322,12 +325,12 @@ class TestEppsPulley:
         assert result.shape == (3,)
 
 
-class TestEppsPulleyCharacteristicFunction:
+class TestDeprecatedEppsPulleyCharacteristicFunction:
     """Test the characteristic function methods."""
 
     @pytest.fixture
     def ep_test(self):
-        return EppsPulley()
+        return DeprecatedEppsPulley()
 
     def test_empirical_cf_shape(self, ep_test):
         """Test empirical CF returns correct shape."""
@@ -405,16 +408,16 @@ class TestEppsPulleyCharacteristicFunction:
         assert torch.allclose(cf.imag, expected_imag, atol=1e-6)
 
 
-class TestEppsPulleyWeightFunction:
+class TestDeprecatedEppsPulleyWeightFunction:
     """Test the weight function."""
 
     @pytest.fixture
     def ep_test_gaussian(self):
-        return EppsPulley(weight_type="gaussian")
+        return DeprecatedEppsPulley(weight_type="gaussian")
 
     @pytest.fixture
     def ep_test_uniform(self):
-        return EppsPulley(weight_type="uniform")
+        return DeprecatedEppsPulley(weight_type="uniform")
 
     def test_gaussian_weight_shape(self, ep_test_gaussian):
         """Test gaussian weight returns correct shape."""
@@ -570,7 +573,7 @@ class TestEppsPulleyEdgeCases:
 
     def test_very_narrow_t_range(self):
         """Test with very narrow t range."""
-        ep_test = EppsPulley(t_range=(-0.5, 0.5))
+        ep_test = EppsPulley(t_max=0.5)
         torch.manual_seed(42)
         x = torch.randn(100, 2)
 
@@ -580,7 +583,7 @@ class TestEppsPulleyEdgeCases:
 
     def test_very_wide_t_range(self):
         """Test with very wide t range."""
-        ep_test = EppsPulley(t_range=(-20, 20))
+        ep_test = EppsPulley(t_max=20)
         torch.manual_seed(42)
         x = torch.randn(100, 2)
 
@@ -619,13 +622,13 @@ class TestEppsPulleyStatistical:
         for i in range(20):
             torch.manual_seed(i)
             x = torch.randn(50, 1)
-            small_stats.append(ep_test(x)[0].item())
+            small_stats.append(ep_test(x)[0].item() / len(x))
 
         large_stats = []
         for i in range(20):
             torch.manual_seed(i)
             x = torch.randn(500, 1)
-            large_stats.append(ep_test(x)[0].item())
+            large_stats.append(ep_test(x)[0].item() / len(x))
 
         small_var = np.var(small_stats)
         large_var = np.var(large_stats)
@@ -654,20 +657,18 @@ class TestEppsPulleyStatistical:
         ), f"Should have high power against uniform: {rejection_rate}"
 
     def test_convergence_with_sample_size(self, ep_test):
-        """Test that statistic decreases with sample size for N(0,1)."""
+        """Compare integrated distances without the sample-size multiplier."""
         torch.manual_seed(42)
 
         x_small = torch.randn(100, 1)
         x_large = torch.randn(2000, 1)
 
-        stat_small = ep_test(x_small)[0]
-        stat_large = ep_test(x_large)[0]
+        distance_small = ep_test(x_small)[0] / len(x_small)
+        distance_large = ep_test(x_large)[0] / len(x_large)
 
-        # Larger sample should have smaller statistic (better estimate)
-        # This is probabilistic, so not always true
-        # Just check both are reasonable
-        assert stat_small < 0.5
-        assert stat_large < 0.3
+        assert distance_small < 0.5
+        assert distance_large < 0.3
+        assert distance_large < distance_small
 
 
 class TestEppsPulleyComparison:
@@ -678,8 +679,8 @@ class TestEppsPulleyComparison:
         torch.manual_seed(42)
         x = torch.randn(200, 2)
 
-        ep_gaussian = EppsPulley(weight_type="gaussian")
-        ep_uniform = EppsPulley(weight_type="uniform")
+        ep_gaussian = DeprecatedEppsPulley(weight_type="gaussian")
+        ep_uniform = DeprecatedEppsPulley(weight_type="uniform")
 
         result_gaussian = ep_gaussian(x)
         result_uniform = ep_uniform(x)
@@ -695,8 +696,8 @@ class TestEppsPulleyComparison:
         # Use non-normal data
         x = torch.rand(200, 2)
 
-        ep_narrow = EppsPulley(t_range=(-1, 1))
-        ep_wide = EppsPulley(t_range=(-10, 10))
+        ep_narrow = EppsPulley(t_max=1)
+        ep_wide = EppsPulley(t_max=10)
 
         result_narrow = ep_narrow(x)
         result_wide = ep_wide(x)
